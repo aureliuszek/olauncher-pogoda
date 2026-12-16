@@ -1,0 +1,167 @@
+name: Build Olauncher z pogoda
+on:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Pobierz Olauncher i nalóż patch
+        run: |
+          git clone https://github.com/tanujnotes/Olauncher.git src
+          cd src
+          git checkout 480d8973193f3e6d46144fcd57a809b69775aa83
+          cat > ../weather.patch <<'PATCH_EOF'
+          diff --git a/app/src/main/java/app/olauncher/helper/WeatherHelper.kt b/app/src/main/java/app/olauncher/helper/WeatherHelper.kt
+          new file mode 100644
+          index 0000000..b7dfc82
+          --- /dev/null
+          +++ b/app/src/main/java/app/olauncher/helper/WeatherHelper.kt
+          @@ -0,0 +1,68 @@
+          +package app.olauncher.helper
+          +
+          +import android.content.Context
+          +import org.json.JSONObject
+          +import java.net.HttpURLConnection
+          +import java.net.URL
+          +
+          +// Pogoda z Open-Meteo (bez klucza API). Cache 30 minut.
+          +object WeatherHelper {
+          +    // nazwa, szerokość, długość geograficzna
+          +    private val CITIES = listOf(
+          +        Triple("Kraków", 50.0647, 19.9450),
+          +        Triple("Maków Podhalański", 49.7170, 19.6670)
+          +    )
+          +    private val SLOTS = listOf(5, 8, 12, 16, 20, 24) // 24 = północ (00:00 następnego dnia)
+          +    private const val CACHE_MS = 30 * 60 * 1000L
+          +    private const val PREFS = "olauncher_weather"
+          +
+          +    fun cached(context: Context): String? =
+          +        context.getSharedPreferences(PREFS, 0).getString("text", null)
+          +
+          +    /** Wywołuj z wątku w tle. Zwraca gotowy, wieloliniowy tekst albo null przy błędzie. */
+          +    fun fetch(context: Context): String? {
+          +        val sp = context.getSharedPreferences(PREFS, 0)
+          +        val age = System.currentTimeMillis() - sp.getLong("time", 0)
+          +        if (age < CACHE_MS && sp.getString("text", null) != null) return sp.getString("text", null)
+          +        return try {
+          +            val text = CITIES.joinToString("\n\n") { (name, lat, lon) -> format(name, lat, lon) }
+          +            sp.edit().putString("text", text).putLong("time", System.currentTimeMillis()).apply()
+          +            text
+          +        } catch (e: Exception) {
+          +            null
+          +        }
+          +    }
+          +
+          +    private fun format(name: String, lat: Double, lon: Double): String {
+          +        val json = JSONObject(get("https://api.open-meteo.com/v1/forecast?latitude=$lat&longitude=$lon" +
+          +                "&current=temperature_2m,weather_code&hourly=temperature_2m" +
+          +                "&forecast_days=2&timezone=Europe%2FWarsaw"))
+          +        val cur = json.getJSONObject("current")
+          +        val hourly = json.getJSONObject("hourly").getJSONArray("temperature_2m")
+          +        val now = "${icon(cur.getInt("weather_code"))} ${deg(cur.getDouble("temperature_2m"))}".trim()
+          +        // hourly[0] = dziś 00:00, hourly[24] = jutro 00:00
+          +        val slots = SLOTS.map { "$it:00 ${deg(hourly.getDouble(it))}" }
+          +        return "$name · teraz $now\n" +
+          +                slots.take(3).joinToString(" · ") + "\n" +
+          +                slots.drop(3).joinToString(" · ")
+          +    }
+          +
+          +    private fun deg(t: Double) = "${Math.round(t)}°"
+          +
+          +    private fun get(url: String): String {
+          +        val c = URL(url).openConnection() as HttpURLConnection
+          +        c.connectTimeout = 8000; c.readTimeout = 8000
+          +        return try { c.inputStream.bufferedReader().readText() } finally { c.disconnect() }
+          +    }
+          +
+          +    private fun icon(code: Int) = when (code) {
+          +        0 -> "☀️"
+          +        1, 2 -> "🌤️"
+          +        3 -> "☁️"
+          +        45, 48 -> "🌫️"
+          +        in 51..67, in 80..82 -> "🌧️"
+          +        in 71..77, 85, 86 -> "❄️"
+          +        in 95..99 -> "⛈️"
+          +        else -> ""
+          +    }
+          +}
+          diff --git a/app/src/main/java/app/olauncher/ui/HomeFragment.kt b/app/src/main/java/app/olauncher/ui/HomeFragment.kt
+          index 1b80e2e..039d554 100644
+          --- a/app/src/main/java/app/olauncher/ui/HomeFragment.kt
+          +++ b/app/src/main/java/app/olauncher/ui/HomeFragment.kt
+          @@ -23,6 +23,10 @@ import androidx.core.view.isVisible
+           import androidx.core.view.setPadding
+           import androidx.lifecycle.Observer
+           import androidx.lifecycle.ViewModelProvider
+          +import androidx.lifecycle.lifecycleScope
+          +import kotlinx.coroutines.Dispatchers
+          +import kotlinx.coroutines.launch
+          +import kotlinx.coroutines.withContext
+           import androidx.navigation.fragment.findNavController
+           import app.olauncher.MainViewModel
+           import app.olauncher.R
+          @@ -40,6 +44,7 @@ import app.olauncher.helper.openAlarmApp
+           import app.olauncher.helper.openCalendar
+           import app.olauncher.helper.openCameraApp
+           import app.olauncher.helper.openDialerApp
+          +import app.olauncher.helper.WeatherHelper
+           import app.olauncher.helper.setPlainWallpaperByTheme
+           import app.olauncher.helper.showToast
+           import app.olauncher.listener.OnSwipeTouchListener
+          @@ -284,6 +289,16 @@ class HomeFragment : BaseFragment(), View.OnClickListener, View.OnLongClickListe
+                           dateText = getString(R.string.day_battery, dateText, battery)
+                   }
+                   binding.date.text = dateText.replace(".,", ",")
+          +
+          +        val ctx = requireContext().applicationContext
+          +        fun show(w: String?) {
+          +            _binding?.weather?.apply { text = w ?: ""; isVisible = !w.isNullOrBlank() }
+          +        }
+          +        show(WeatherHelper.cached(ctx))
+          +        viewLifecycleOwner.lifecycleScope.launch {
+          +            val w = withContext(Dispatchers.IO) { WeatherHelper.fetch(ctx) }
+          +            if (w != null) show(w)
+          +        }
+               }
+
+               @RequiresApi(Build.VERSION_CODES.Q)
+          diff --git a/app/src/main/res/layout/fragment_home.xml b/app/src/main/res/layout/fragment_home.xml
+          index 15ca5bd..f922a8a 100644
+          --- a/app/src/main/res/layout/fragment_home.xml
+          +++ b/app/src/main/res/layout/fragment_home.xml
+          @@ -54,6 +54,18 @@
+                       android:paddingHorizontal="3dp"
+                       android:textSize="@dimen/date_size"
+                       tools:text="Thu, 30 Dec" />
+          +
+          +        <TextView
+          +            android:id="@+id/weather"
+          +            style="@style/TextSmall"
+          +            android:layout_width="wrap_content"
+          +            android:layout_height="wrap_content"
+          +            android:layout_marginTop="12dp"
+          +            android:paddingHorizontal="3dp"
+          +            android:textSize="12sp"
+          +            android:visibility="gone"
+          +            tools:text="Kraków · teraz ☁️ 3°\n5:00 1° · 8:00 2° · 12:00 4°\n16:00 5° · 20:00 3° · 24:00 2°"
+          +            tools:visibility="visible" />
+               </LinearLayout>
+
+               <!-- Screen time-->
+
+          PATCH_EOF
+          git apply ../weather.patch
+      - name: Zbuduj APK
+        working-directory: src
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: olauncher-pogoda-apk
+          path: src/app/build/outputs/apk/debug/*.apk

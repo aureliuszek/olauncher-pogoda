@@ -1,4 +1,4 @@
-name: Build Olauncher z pogoda
+name: Build Olauncher z pogoda 2
 on:
   workflow_dispatch:
 jobs:
